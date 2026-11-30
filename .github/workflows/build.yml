@@ -1,0 +1,90 @@
+name: Build Windows x64
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Checkout official NVIDIA NVAPI SDK
+        uses: actions/checkout@v4
+        with:
+          repository: NVIDIA/nvapi
+          path: nvapi
+
+      - name: Setup MSVC x64 developer environment
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Compile writeValueToDisplay.exe
+        shell: pwsh
+        run: |
+          $libFile = Get-ChildItem -Path .\nvapi -Filter nvapi64.lib -Recurse | Select-Object -First 1
+          if (-not $libFile) {
+            throw "Could not locate nvapi64.lib inside NVIDIA/nvapi checkout."
+          }
+          $libDir = $libFile.DirectoryName
+          $headerFile = Get-ChildItem -Path .\nvapi -Filter nvapi.h -Recurse | Select-Object -First 1
+          if (-not $headerFile) {
+            throw "Could not locate nvapi.h inside NVIDIA/nvapi checkout."
+          }
+          $incDir = $headerFile.DirectoryName
+          Write-Host "Using NVAPI include: $incDir"
+          Write-Host "Using NVAPI lib dir: $libDir"
+
+          cl.exe /nologo /std:c++17 /O2 /EHsc /GS /sdl /W4 /WX `
+            /external:I "$incDir" /external:W0 `
+            writeValueToDisplay.cpp `
+            /Fe:writeValueToDisplay.exe `
+            /link /LIBPATH:"$libDir" /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+
+          if ($LASTEXITCODE -ne 0) {
+            throw "Compilation failed with exit code $LASTEXITCODE"
+          }
+
+      - name: Smoke-test CLI argument validation
+        shell: pwsh
+        run: |
+          .\writeValueToDisplay.exe --help
+          if ($LASTEXITCODE -ne 0) { throw "--help should exit 0, got $LASTEXITCODE" }
+
+          $invalidCases = @(
+            @(),
+            @("-1", "0x32", "0x10"),
+            @("abc", "0x32", "0x10"),
+            @("0", "0x10000", "0x10"),
+            @("0", "0x32", "0x100"),
+            @("0", "0x32", "0x10", "0x100"),
+            @("0", "0x", "0x10"),
+            @("0", "xyz", "0x10")
+          )
+
+          foreach ($case in $invalidCases) {
+            & .\writeValueToDisplay.exe @case
+            if ($LASTEXITCODE -eq 0) {
+              throw "Expected non-zero exit code for args: $($case -join ' ')"
+            }
+          }
+
+          $hash = (Get-FileHash -Path .\writeValueToDisplay.exe -Algorithm SHA256).Hash
+          Write-Host "Built writeValueToDisplay.exe SHA-256: $hash"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: writeValueToDisplay-win64
+          path: writeValueToDisplay.exe
+          if-no-files-found: error

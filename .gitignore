@@ -1,0 +1,21 @@
+# Compiled binaries & build artifacts
+*.exe
+*.obj
+*.o
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.log
+
+# Visual Studio / IDE
+.vs/
+x64/
+x86/
+Debug/
+Release/
+*.user
+*.suo
+
+# Local NVAPI SDK checkout
+nvapi/
