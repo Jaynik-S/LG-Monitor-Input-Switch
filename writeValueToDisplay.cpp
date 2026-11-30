@@ -1,14 +1,21 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <ctype.h>
+#include <errno.h>
+#include <limits.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #include "nvapi.h"
 
 #pragma comment(lib, "nvapi64.lib")
 
 namespace {
+
+constexpr unsigned int kMaxDisplays = NVAPI_MAX_PHYSICAL_GPUS * NVAPI_MAX_DISPLAY_HEADS;
 
 struct NvApiGuard {
     bool initialized = false;
@@ -26,45 +33,169 @@ struct NvApiGuard {
     }
 };
 
+void PrintUsage(FILE* stream) {
+    fprintf(stream, "Usage:\n");
+    fprintf(stream, "  writeValueToDisplay.exe --list\n");
+    fprintf(stream, "  writeValueToDisplay.exe <display_index> <input_value> <command_code> [register_address]\n\n");
+    fprintf(stream, "Arguments:\n");
+    fprintf(stream, "  --list, -l        List active NVIDIA displays with their NVAPI display_index\n");
+    fprintf(stream, "  --help, -h        Show this help message\n");
+    fprintf(stream, "  display_index     Non-negative decimal NVAPI display index (use --list to check)\n");
+    fprintf(stream, "  input_value       Hexadecimal value to write (0x00..0xFFFF)\n");
+    fprintf(stream, "  command_code      Hexadecimal VCP or vendor command code (0x00..0xFF)\n");
+    fprintf(stream, "  register_address  Hexadecimal DDC/CI source address byte (0x00..0xFF, default 0x51)\n");
+}
+
+bool ParseDisplayIndex(const char* text, unsigned int* outIndex) {
+    if (text == NULL || outIndex == NULL || text[0] == '\0') {
+        return false;
+    }
+    if (!isdigit(static_cast<unsigned char>(text[0]))) {
+        return false;
+    }
+
+    errno = 0;
+    char* endPtr = NULL;
+    unsigned long value = strtoul(text, &endPtr, 10);
+    if (errno != 0 || endPtr == text || *endPtr != '\0' || value > UINT_MAX) {
+        return false;
+    }
+
+    *outIndex = static_cast<unsigned int>(value);
+    return true;
+}
+
+bool ParseHexUint(const char* text, unsigned long maxValue, unsigned long* outValue) {
+    if (text == NULL || outValue == NULL || text[0] == '\0') {
+        return false;
+    }
+
+    const char* digits = text;
+    if (digits[0] == '0' && (digits[1] == 'x' || digits[1] == 'X')) {
+        digits += 2;
+    }
+    if (digits[0] == '\0' || !isxdigit(static_cast<unsigned char>(digits[0]))) {
+        return false;
+    }
+
+    errno = 0;
+    char* endPtr = NULL;
+    unsigned long value = strtoul(digits, &endPtr, 16);
+    if (errno != 0 || endPtr == digits || *endPtr != '\0' || value > maxValue) {
+        return false;
+    }
+
+    *outValue = value;
+    return true;
+}
+
+bool EnumerateDisplays(NvDisplayHandle* handles, unsigned int maxDisplays, unsigned int* outCount) {
+    unsigned int count = 0;
+    for (unsigned int i = 0; i < maxDisplays; ++i) {
+        NvAPI_Status status = NvAPI_EnumNvidiaDisplayHandle(i, &handles[i]);
+        if (status == NVAPI_END_ENUMERATION) {
+            break;
+        }
+        if (status != NVAPI_OK) {
+            fprintf(stderr, "NvAPI_EnumNvidiaDisplayHandle() failed with status %d\n", status);
+            return false;
+        }
+        ++count;
+    }
+
+    *outCount = count;
+    return true;
+}
+
+int ListDisplays() {
+    NvApiGuard nvapi;
+    NvAPI_Status status = nvapi.init();
+    if (status != NVAPI_OK) {
+        fprintf(stderr, "NvAPI_Initialize() failed with status %d\n", status);
+        return 1;
+    }
+
+    NvDisplayHandle handles[kMaxDisplays] = { 0 };
+    unsigned int displayCount = 0;
+    if (!EnumerateDisplays(handles, kMaxDisplays, &displayCount)) {
+        return 1;
+    }
+
+    if (displayCount == 0) {
+        printf("No NVIDIA displays found.\n");
+        return 0;
+    }
+
+    for (unsigned int i = 0; i < displayCount; ++i) {
+        NvAPI_ShortString displayName = { 0 };
+        const char* nameStr = "<unknown>";
+        if (NvAPI_GetAssociatedNvidiaDisplayName(handles[i], displayName) == NVAPI_OK && displayName[0] != '\0') {
+            nameStr = displayName;
+        }
+
+        NvU32 outputId = 0;
+        if (NvAPI_GetAssociatedDisplayOutputId(handles[i], &outputId) == NVAPI_OK) {
+            printf("%u: %s (outputId=0x%08X)\n", i, nameStr, static_cast<unsigned int>(outputId));
+        } else {
+            printf("%u: %s (outputId=<unavailable>)\n", i, nameStr);
+        }
+    }
+
+    return 0;
+}
+
 }  // namespace
 
 BOOL CalculateI2cChecksum(const NV_I2C_INFO& i2cInfo);
-BOOL WriteValueToMonitor(NvPhysicalGpuHandle hPhysicalGpu, NvU32 displayId, BYTE input_value, BYTE command_code, BYTE register_address);
+BOOL WriteValueToMonitor(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 displayId,
+    uint16_t input_value,
+    BYTE command_code,
+    BYTE register_address);
 
 int main(int argc, char* argv[]) {
-    int display_index = 0;
-    BYTE input_value = 0;
-    BYTE command_code = 0;  // VCP code or equivalent
-    BYTE register_address = 0x51;
-
-    // Usage: writeValueToDisplay.exe [display_index] [input_value] [command_code]
-    // Uses default register address 0x51 used for VCP codes
-    if (argc == 4) {
-        display_index = atoi(argv[1]);
-        input_value = static_cast<BYTE>(strtol(argv[2], NULL, 16));
-        command_code = static_cast<BYTE>(strtol(argv[3], NULL, 16));
+    if (argc == 2) {
+        if (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+            PrintUsage(stdout);
+            return 0;
+        }
+        if (strcmp(argv[1], "--list") == 0 || strcmp(argv[1], "-l") == 0) {
+            return ListDisplays();
+        }
     }
-    // Usage: writeValueToDisplay.exe [display_index] [input_value] [command_code] [register_address]
-    else if (argc == 5) {
-        display_index = atoi(argv[1]);
-        input_value = static_cast<BYTE>(strtol(argv[2], NULL, 16));
-        command_code = static_cast<BYTE>(strtol(argv[3], NULL, 16));
-        register_address = static_cast<BYTE>(strtol(argv[4], NULL, 16));
-    } else {
-        fprintf(stderr, "Incorrect number of arguments!\n\n");
 
-        fprintf(stderr, "Arguments:\n");
-        fprintf(stderr, "display_index    - Index assigned to monitor (0 for first screen)\n");
-        fprintf(stderr, "input_value      - Value to write to screen\n");
-        fprintf(stderr, "command_code     - VCP code or other\n");
-        fprintf(stderr, "register_address - Address to write to, default 0x51 for VCP codes\n\n");
-
-        fprintf(stderr, "Usage:\n");
-        fprintf(stderr, "writeValueToDisplay.exe [display_index] [input_value] [command_code]\n");
-        fprintf(stderr, "OR\n");
-        fprintf(stderr, "writeValueToDisplay.exe [display_index] [input_value] [command_code] [register_address]\n");
+    if (argc != 4 && argc != 5) {
+        fprintf(stderr, "Error: incorrect number of arguments.\n\n");
+        PrintUsage(stderr);
         return 1;
     }
+
+    unsigned int display_index = 0;
+    unsigned long parsed_input = 0;
+    unsigned long parsed_command = 0;
+    unsigned long parsed_register = 0x51;
+
+    if (!ParseDisplayIndex(argv[1], &display_index)) {
+        fprintf(stderr, "Error: invalid display_index '%s' (expected a non-negative decimal integer).\n", argv[1]);
+        return 1;
+    }
+    if (!ParseHexUint(argv[2], 0xFFFF, &parsed_input)) {
+        fprintf(stderr, "Error: invalid input_value '%s' (expected hex 0x00..0xFFFF).\n", argv[2]);
+        return 1;
+    }
+    if (!ParseHexUint(argv[3], 0xFF, &parsed_command)) {
+        fprintf(stderr, "Error: invalid command_code '%s' (expected hex 0x00..0xFF).\n", argv[3]);
+        return 1;
+    }
+    if (argc == 5 && !ParseHexUint(argv[4], 0xFF, &parsed_register)) {
+        fprintf(stderr, "Error: invalid register_address '%s' (expected hex 0x00..0xFF).\n", argv[4]);
+        return 1;
+    }
+
+    const uint16_t input_value = static_cast<uint16_t>(parsed_input);
+    const BYTE command_code = static_cast<BYTE>(parsed_command);
+    const BYTE register_address = static_cast<BYTE>(parsed_register);
 
     // Initialize NVAPI (automatically unloaded on exit via NvApiGuard).
     NvApiGuard nvapi;
@@ -75,20 +206,10 @@ int main(int argc, char* argv[]) {
     }
 
     // Enumerate display handles with explicit bounds check.
-    constexpr unsigned int MAX_DISPLAYS = NVAPI_MAX_PHYSICAL_GPUS * NVAPI_MAX_DISPLAY_HEADS;
-    NvDisplayHandle hDisplay_a[MAX_DISPLAYS] = { 0 };
+    NvDisplayHandle hDisplay_a[kMaxDisplays] = { 0 };
     unsigned int displayCount = 0;
-
-    for (unsigned int i = 0; i < MAX_DISPLAYS; ++i) {
-        nvapiStatus = NvAPI_EnumNvidiaDisplayHandle(i, &hDisplay_a[i]);
-        if (nvapiStatus == NVAPI_END_ENUMERATION) {
-            break;
-        }
-        if (nvapiStatus != NVAPI_OK) {
-            fprintf(stderr, "NvAPI_EnumNvidiaDisplayHandle() failed with status %d\n", nvapiStatus);
-            return 1;
-        }
-        ++displayCount;
+    if (!EnumerateDisplays(hDisplay_a, kMaxDisplays, &displayCount)) {
+        return 1;
     }
 
     if (displayCount == 0) {
@@ -96,8 +217,12 @@ int main(int argc, char* argv[]) {
         return 1;
     }
 
-    if (display_index < 0 || static_cast<unsigned int>(display_index) >= displayCount) {
-        fprintf(stderr, "Invalid display_index %d (valid range: 0..%u).\n", display_index, displayCount - 1);
+    if (display_index >= displayCount) {
+        fprintf(
+            stderr,
+            "Error: display_index %u out of range (valid range: 0..%u; run --list to view displays).\n",
+            display_index,
+            displayCount - 1);
         return 1;
     }
 
@@ -152,12 +277,20 @@ BOOL CalculateI2cChecksum(const NV_I2C_INFO& i2cInfo) {
 }
 
 // Writes input_value to the display over the DDC/CI I2C bus.
-BOOL WriteValueToMonitor(NvPhysicalGpuHandle hPhysicalGpu, NvU32 displayId, BYTE input_value, BYTE command_code, BYTE register_address) {
+BOOL WriteValueToMonitor(
+    NvPhysicalGpuHandle hPhysicalGpu,
+    NvU32 displayId,
+    uint16_t input_value,
+    BYTE command_code,
+    BYTE register_address) {
     // 7-bit I2C address for DDC/CI display control is 0x37.
     // Upper 7 bits hold the slave address, LSB holds Read (1) / Write (0).
     // Hardcoding 0x37 ensures writes only target the DDC/CI channel and never the EDID EEPROM (0x50).
     constexpr NvU8 i2cDeviceAddr = 0x37;
     constexpr NvU8 i2cWriteDeviceAddr = static_cast<NvU8>(i2cDeviceAddr << 1);  // 0x6E
+
+    const BYTE valueHigh = static_cast<BYTE>((input_value >> 8) & 0xFF);
+    const BYTE valueLow = static_cast<BYTE>(input_value & 0xFF);
 
     // DDC/CI "Set VCP Feature" packet:
     //   0x6E - i2cWriteDeviceAddr (slave 0x37, write)
@@ -165,11 +298,11 @@ BOOL WriteValueToMonitor(NvPhysicalGpuHandle hPhysicalGpu, NvU32 displayId, BYTE
     //   0x84 - 0x80 | 4 (4-byte payload length)
     //   0x03 - Set VCP Feature opcode
     //   0x?? - command_code (VCP code)
-    //   0x00 - input_value high byte
-    //   0x?? - input_value low byte
+    //   0x?? - input_value high byte (SH)
+    //   0x?? - input_value low byte (SL)
     //   0x?? - XOR checksum over all preceding bytes
     BYTE registerAddr[] = { register_address };
-    BYTE modifyBytes[] = { 0x84, 0x03, command_code, 0x00, input_value, 0x00 };
+    BYTE modifyBytes[] = { 0x84, 0x03, command_code, valueHigh, valueLow, 0x00 };
 
     NV_I2C_INFO i2cInfo = { 0 };
     i2cInfo.version = NV_I2C_INFO_VER;
