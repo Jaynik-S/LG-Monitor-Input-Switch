@@ -37,8 +37,8 @@ writeValueToDisplay.exe --list
 Example output:
 
 ```text
-0: \\.\DISPLAY1 (outputId=0x00000001)
-1: \\.\DISPLAY2 (outputId=0x00000002)
+0: \\.\DISPLAY1 (outputId=0x00000001) model="<name>" serial="<edid serial>" edid=<MFG>-<product>
+1: \\.\DISPLAY2 (outputId=0x00000002) model="<name>" serial="<edid serial>" edid=<MFG>-<product>
 ```
 
 ### 2. Show help
@@ -56,6 +56,9 @@ writeValueToDisplay.exe <display_index> <input_value> <command_code> [register_a
 | Argument / Flag | Format | Description |
 | --------------- | ------ | ----------- |
 | `--list`, `-l` | Flag | List active NVIDIA displays with their NVAPI `display_index` and `outputId` |
+| `--list-hid` | Flag | List the LG UltraGear USB HID bridge interface (`043E:9A8A`, `MI_00`, usage page `FF00`) |
+| `--serial <text>` | Option | Select the NVIDIA display by EDID serial instead of an index (`--list` prints serials) |
+| `--ultragear` | Option | Send the command to the LG UltraGear 32GQ850-B over USB HID instead of NVAPI (add `--verbose` to dump packets) |
 | `--help`, `-h` | Flag | Print usage information and exit `0` |
 | `display_index` | Decimal (`>= 0`) | NVAPI display index from `--list` (typically `0` for the first screen) |
 | `input_value` | Hex (`0x00..0xFFFF`) | Value to write (sent as 16-bit big-endian `SH`/`SL`; 8-bit values send `SH=0x00`) |
@@ -66,7 +69,7 @@ writeValueToDisplay.exe <display_index> <input_value> <command_code> [register_a
 
 * `input_value`, `command_code`, and `register_address` are always parsed as **hexadecimal** (with or without a `0x` prefix; e.g., `50` is parsed as `0x50` = 80, not decimal 50).
 * Invalid, negative, or out-of-range arguments are rejected immediately with a descriptive error on `stderr` and exit code `1`.
-* Exits with code `0` on success and `1` on any argument, NVAPI, or I2C failure — safe to check with `ERRORLEVEL` in `.bat` / PowerShell scripts.
+* Exit codes: `0` success, `1` argument / NVAPI / I2C / HID failure, `2` display or HID interface not found, `3` UltraGear request sent but never acknowledged, `4` `--serial` could not read any display EDID. Safe to check with `ERRORLEVEL` in `.bat` / PowerShell scripts — safe to check with `ERRORLEVEL` in `.bat` / PowerShell scripts.
 
 ## Examples
 
@@ -110,15 +113,41 @@ You can save a `.bat` file (or bind it to a desktop shortcut / AutoHotkey hotkey
 if errorlevel 1 pause
 ```
 
-## UltraFine USB Auto-Switch (tray app)
+## Automatic dual-monitor switching (tray app)
 
-`UltraFineSwitch.exe` is a small tray app that switches an LG UltraFine monitor between two computers in sync with a USB peripheral switch (e.g. UGREEN). It watches for a USB device (default `VID_05AC&PID_024F`, a keyboard): when it disconnects the monitor goes to HDMI 2 (`0x91`), when it reconnects it goes to HDMI 1 (`0x90`), via `writeValueToDisplay.exe 1 <value> 0xF4 0x50`.
+`UltraFineSwitch.exe` is a small tray app that moves **both** LG monitors between a desktop PC and a laptop in sync with a USB peripheral switch (e.g. UGREEN). It watches a keyboard that follows the switch (`VID_05AC&PID_024F`):
 
-1. Build it (no SDK needed, uses the built-in .NET Framework compiler): `.\build-tray.ps1`
-2. Put `UltraFineSwitch.exe` next to `writeValueToDisplay.exe` and run it. A tray icon appears; right-click it to switch manually, open the log, or exit.
-3. Optional: right-click the exe and choose **Pin to taskbar**.
+| Keyboard | UltraGear 32GQ850-B (USB HID) | UltraFine (NVAPI I2C) |
+| -------- | ----------------------------- | --------------------- |
+| Connects to the desktop | DisplayPort (`0xF4 = 0x00D0`, source `0x50`) | HDMI 1 (`0xF4 = 0x0090`, source `0x50`) |
+| Disconnects from the desktop | HDMI 2 (`0xF4 = 0x0091`, source `0x50`) | HDMI 2 (`0xF4 = 0x0091`, source `0x50`) |
 
-Activity and `writeValueToDisplay.exe` exit codes are logged to `UltraFineSwitch.log` next to the exe. To change the device or display index/input values, edit [UltraFineSwitch.cs](UltraFineSwitch.cs) and rebuild.
+The UltraGear ignores DDC/CI over DisplayPort, so it is driven through its USB upstream port instead (the same HID I2C bridge LG OnScreen Control uses). The protocol is documented in [docs/ultragear-hid-protocol.md](docs/ultragear-hid-protocol.md); the reference script is [diagnostics/test_hid_i2c.py](diagnostics/test_hid_i2c.py) (`pip install hidapi`).
+
+### Setup
+
+1. Connect the UltraGear's **USB-B upstream port to the desktop PC** (the HID bridge lives there).
+2. Build the tray app (no SDK needed, uses the built-in .NET Framework compiler): `.\build-tray.ps1`. Get `writeValueToDisplay.exe` from the release or build it below.
+3. Put both exes in one folder and run `UltraFineSwitch.exe`. Optionally right-click it and choose **Pin to taskbar**. The tray menu has manual *Switch both monitors to Desktop/Laptop*, *Open log* and *Exit*.
+4. Adjust the constants at the top of [UltraFineSwitch.cs](UltraFineSwitch.cs) (keyboard VID/PID, UltraFine EDID serial, input codes) and rebuild if your hardware differs. Find the UltraFine serial with `writeValueToDisplay.exe --list`.
+
+### How it works
+
+```mermaid
+flowchart LR
+    A[USB switch pressed] --> B[Windows WM_DEVICECHANGE]
+    B --> C["Debounce 500 ms"]
+    C --> D[Single worker thread]
+    D --> E{"Keyboard present?<br/>(changed since last check)"}
+    E -- no --> Z[Nothing to do]
+    E -- yes --> F["UltraGear: --ultragear value<br/>(USB HID, up to 3 tries)"]
+    E -- yes --> G["UltraFine: --serial value<br/>(NVAPI, up to 3 tries)"]
+```
+
+* **Event driven**: a hidden window receives `WM_DEVICECHANGE`; events are debounced and processed one at a time by a single worker. A 15 s reconciliation check and a resume-from-sleep check exist only as safety nets, and the log records which trigger fired.
+* **Independent monitors**: each monitor is switched on its own thread with up to 3 attempts, so a failure or disconnection on one never stops the other. Each attempt runs `writeValueToDisplay.exe` with a 15 s timeout.
+* **Stable UltraFine identity**: the UltraFine is found by its EDID serial, not its NVAPI index. The index (`1`) is used only if no display exposes a readable EDID.
+* **Honest logging**: `UltraFineSwitch.log` (next to the exe) says "command sent", never "switched". The UltraGear's input register cannot be read back, so a successful bridge reply does not prove the physical input changed.
 ## Safety Notes
 
 * **Cannot overwrite monitor EDID**: The 7-bit I2C slave address is hardcoded to **`0x37`** (`0x6E` write address, `bIsDDCPort = TRUE`), targeting only the monitor's DDC/CI control channel. Passing `0x50` as `register_address` sets the DDC/CI source-address byte in the packet and **does not** write to the monitor's EDID EEPROM (slave address `0x50`).
