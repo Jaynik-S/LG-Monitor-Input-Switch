@@ -110,6 +110,15 @@ You can save a `.bat` file (or bind it to a desktop shortcut / AutoHotkey hotkey
 if errorlevel 1 pause
 ```
 
+## UltraFine USB Auto-Switch (tray app)
+
+`UltraFineSwitch.exe` is a small tray app that switches an LG UltraFine monitor between two computers in sync with a USB peripheral switch (e.g. UGREEN). It watches for a USB device (default `VID_05AC&PID_024F`, a keyboard): when it disconnects the monitor goes to HDMI 2 (`0x91`), when it reconnects it goes to HDMI 1 (`0x90`), via `writeValueToDisplay.exe 1 <value> 0xF4 0x50`.
+
+1. Build it (no SDK needed, uses the built-in .NET Framework compiler): `.\build-tray.ps1`
+2. Put `UltraFineSwitch.exe` next to `writeValueToDisplay.exe` and run it. A tray icon appears; right-click it to switch manually, open the log, or exit.
+3. Optional: right-click the exe and choose **Pin to taskbar**.
+
+Activity and `writeValueToDisplay.exe` exit codes are logged to `UltraFineSwitch.log` next to the exe. To change the device or display index/input values, edit [UltraFineSwitch.cs](UltraFineSwitch.cs) and rebuild.
 ## Safety Notes
 
 * **Cannot overwrite monitor EDID**: The 7-bit I2C slave address is hardcoded to **`0x37`** (`0x6E` write address, `bIsDDCPort = TRUE`), targeting only the monitor's DDC/CI control channel. Passing `0x50` as `register_address` sets the DDC/CI source-address byte in the packet and **does not** write to the monitor's EDID EEPROM (slave address `0x50`).
