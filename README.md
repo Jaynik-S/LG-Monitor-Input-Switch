@@ -1,172 +1,147 @@
-# nvAPI-i2c-writer
+# LG Monitor Input Switch
 
-Send DDC/CI VCP or vendor-specific commands to an NVIDIA-attached monitor over I2C using the NVIDIA NVAPI (`NvAPI_I2CWrite`).
+Software-controlled monitor input switching—and optional automatic **software KVM** switching—for LG monitors on Windows where **ControlMyMonitor**, **Twinkle Tray**, and standard DDC/CI (`0x60`) tools fail.
 
-### History
+> **Why standard tools don't work on many LG monitors:**
+> 1. **Proprietary VCP & Source Address (LG UltraFine, UltraWide, older UltraGear):** Windows' built-in DDC/CI API hardcodes the I²C source address to `0x51` and standard tools send VCP `0x60`. Many LG monitors silently ignore `0x60` and instead require proprietary VCP **`0xF4`** with source address **`0x50`**.
+> 2. **Video-Cable Input Blocking (LG UltraGear 32GQ850-B & similar):** Some LG monitors accept brightness (`0x10`) and power (`0xD6`) over DisplayPort/HDMI, but **ignore all input-switching commands (`0x60` and `0xF4`) over the GPU video cable**. This project's distinguishing contribution is a **reverse-engineered USB HID I²C bridge protocol** (captured from LG OnScreen Control) that tunnels `0xF4` commands over the monitor's USB-B/USB-C upstream port—no OnScreen Control installation required.
 
-Forked from [kaleb422/NVapi-write-value-to-monitor](https://github.com/kaleb422/NVapi-write-value-to-monitor), originally created when standard Windows DDC/CI tools (such as ControlMyMonitor) could not switch inputs on certain LG monitors that require a non-standard source address byte (`0x50` instead of `0x51`, see [rockowitz/ddcutil#100](https://github.com/rockowitz/ddcutil/issues/100)).
+---
 
-This fork fixes memory-safety and argument-parsing bugs, adds `--list` for accurate NVAPI display index discovery, supports 16-bit VCP values, and ships reproducible CI-built Windows x64 binaries via GitHub Releases.
+## Which Switching Method Should I Choose?
 
-## Requirements
+| Method | When to Use | Hardware / Setup Requirements |
+| --- | --- | --- |
+| **USB HID Mode (`--ultragear`)** | Your LG monitor ignores `0x60` and `0xF4` over DisplayPort/HDMI (e.g., **32GQ850-B**), or you don't have an NVIDIA GPU | Monitor's **USB-B or USB-C upstream cable** connected to your PC (`043E:9A8A` HID interface) |
+| **NVAPI I²C Mode (`0xF4` + `0x50`)** | Your LG monitor ignores ControlMyMonitor / `0x60`, but accepts `0xF4` over the video cable (e.g., **LG UltraFine**, **27GP850-B**) | **NVIDIA GPU** with NVIDIA drivers (`nvapi64.dll`) and DDC/CI enabled in monitor OSD |
+| **Standard DDC/CI Mode (`0x60`)** | Your monitor follows standard VESA DDC/CI | **NVIDIA GPU** with DDC/CI enabled in monitor OSD |
 
-* **OS**: Windows (64-bit)
-* **GPU**: NVIDIA graphics card with NVIDIA drivers installed (`nvapi64.dll`)
-* **Monitor**: DDC/CI enabled in the monitor's OSD settings
-* **No admin privileges or Visual C++ Redistributable required** (the release binary is statically linked and runs as `asInvoker`)
+> **Tip:** Not sure which your monitor needs? Run `writeValueToDisplay.exe --list-hid` to check for the LG USB HID bridge, or test NVAPI `0xF4` `0x50` over your video cable.
 
-## Download
+---
 
-1. Download `writeValueToDisplay.exe` (and optionally `SHA256SUMS.txt`) from the [Latest Release](https://github.com/Jaynik-S/nvAPI-i2c-writer/releases/latest).
-2. *(Optional)* Verify the binary's SHA-256 hash in PowerShell before running it:
-   ```powershell
-   Get-FileHash .\writeValueToDisplay.exe -Algorithm SHA256
-   ```
-   Compare the output against `SHA256SUMS.txt` on the release page.
+## Monitor Compatibility
 
-## Usage
+| Monitor Model | Status | Working Method | Common `0xF4` Input Codes (Source `0x50`) | Notes |
+| --- | --- | --- | --- | --- |
+| **LG UltraFine** | **Confirmed** | NVAPI I²C | `0x90` (HDMI 1), `0x91` (HDMI 2) | Standard `0x60` fails; `0xF4`/`0x50` works two-way while PC stays connected |
+| **LG UltraGear 32GQ850-B** | **Confirmed** | **USB HID (`--ultragear`)** | `0xD0` (DisplayPort), `0x91` (HDMI 2) | GPU-cable DP `0x60` and `0xF4` are ignored in firmware; USB-B upstream required |
+| **LG UltraGear 27GP850-B, 27GL850, 34GN850** | Externally Reported | NVAPI I²C / `ddcutil` | `0x90` (HDMI 1), `0x91` (HDMI 2), `0xD0` (DP) | Reported in upstream `NVapi-write-value-to-monitor` and `ddcutil` discussions |
+| **LG 40WP95X, 38WN95C, 32UN880** | Externally Reported | NVAPI I²C / `ddcutil` | `0x90` (HDMI 1), `0xD0` (DP), `0xD1`/`0xD2` (USB-C) | Reported in `ddcutil#100` and community `lg-input-switch` scripts |
+| **LG UltraGear 27GN950-B** | Externally Reported (HID interface) | Potentially USB HID | Untested with this tool | Exposes the same `043E:9A8A` "LG Monitor Controls" USB HID interface |
+| **Other LG UltraGear / OnScreen Control monitors** | Potentially Compatible | USB HID or NVAPI I²C | `0x90`, `0x91`, `0xD0`, `0xD1` | Check `--list-hid` or test with [`diagnostics/test_hid_i2c.py`](diagnostics/test_hid_i2c.py) |
 
-### 1. List active NVIDIA displays
+*Note: USB HID status `0x00` confirms that the monitor's USB bridge completed the I²C transaction, not that the monitor's physical input changed (register `0x60` is not a reliable readback on the 32GQ850-B). Always verify physical input changes visually.*
 
-Run `--list` (or `-l`) to find the exact NVAPI `display_index` for each connected monitor (NVAPI's display ordering can differ from Windows Display Settings or `mstsc.exe /l`):
+---
 
-```cmd
-writeValueToDisplay.exe --list
-```
+## Download & Requirements
 
-Example output:
+* **OS:** Windows 10/11 (64-bit)
+* **Privileges:** Runs as standard user (`asInvoker`), no admin rights or Visual C++ Redistributable required.
+* **Download:** Grab `writeValueToDisplay.exe` (and `UltraFineSwitch.exe` if you want the automatic tray app) from the [`writeValueToDisplay-win64` artifact / Latest Release](https://github.com/Jaynik-S/nvAPI-i2c-writer/releases/latest).
 
-```text
-0: \\.\DISPLAY1 (outputId=0x00000001) model="<name>" serial="<edid serial>" edid=<MFG>-<product>
-1: \\.\DISPLAY2 (outputId=0x00000002) model="<name>" serial="<edid serial>" edid=<MFG>-<product>
-```
+---
 
-### 2. Show help
+## Quick Start (CLI)
 
-```cmd
-writeValueToDisplay.exe --help
-```
-
-### 3. Write a value to a display
+### 1. Discover your displays
 
 ```cmd
-writeValueToDisplay.exe <display_index> <input_value> <command_code> [register_address]
+writeValueToDisplay.exe --list      :: List NVIDIA displays (index, outputId, EDID model & serial)
+writeValueToDisplay.exe --list-hid  :: List LG USB HID bridge interfaces (043E:9A8A, MI_00, FF00)
 ```
 
-| Argument / Flag | Format | Description |
-| --------------- | ------ | ----------- |
-| `--list`, `-l` | Flag | List active NVIDIA displays with their NVAPI `display_index` and `outputId` |
-| `--list-hid` | Flag | List the LG UltraGear USB HID bridge interface (`043E:9A8A`, `MI_00`, usage page `FF00`) |
-| `--serial <text>` | Option | Select the NVIDIA display by EDID serial instead of an index (`--list` prints serials) |
-| `--ultragear` | Option | Send the command to the LG UltraGear 32GQ850-B over USB HID instead of NVAPI (add `--verbose` to dump packets) |
-| `--help`, `-h` | Flag | Print usage information and exit `0` |
-| `display_index` | Decimal (`>= 0`) | NVAPI display index from `--list` (typically `0` for the first screen) |
-| `input_value` | Hex (`0x00..0xFFFF`) | Value to write (sent as 16-bit big-endian `SH`/`SL`; 8-bit values send `SH=0x00`) |
-| `command_code` | Hex (`0x00..0xFF`) | VCP code or vendor-specific command code |
-| `register_address` | Hex (`0x00..0xFF`) | Optional DDC/CI source address byte (default: `0x51`) |
+### 2. Switch inputs via NVAPI (LG UltraFine & compatible models)
 
-**Parsing & exit code behavior:**
-
-* `input_value`, `command_code`, and `register_address` are always parsed as **hexadecimal** (with or without a `0x` prefix; e.g., `50` is parsed as `0x50` = 80, not decimal 50).
-* Invalid, negative, or out-of-range arguments are rejected immediately with a descriptive error on `stderr` and exit code `1`.
-* Exit codes: `0` success, `1` argument / NVAPI / I2C / HID failure, `2` display or HID interface not found, `3` UltraGear request sent but never acknowledged, `4` `--serial` could not read any display EDID. Safe to check with `ERRORLEVEL` in `.bat` / PowerShell scripts — safe to check with `ERRORLEVEL` in `.bat` / PowerShell scripts.
-
-## Examples
-
-### Standard VCP commands (default source address `0x51`)
-
-Set display `0` brightness to 50% (`0x32` = 50) using standard VCP code `0x10`:
+Target by **EDID serial** (recommended—stays stable even if Windows/NVAPI reorders displays) or by **display index**:
 
 ```cmd
-writeValueToDisplay.exe 0 0x32 0x10
-```
+:: Switch monitor with EDID serial 505NTEPJD716 to HDMI 1 (0x90) or HDMI 2 (0x91)
+writeValueToDisplay.exe --serial 505NTEPJD716 0x90 0xF4 0x50
+writeValueToDisplay.exe --serial 505NTEPJD716 0x91 0xF4 0x50
 
-Switch display `0` input to HDMI 1 (`0x11`) on monitors supporting standard VCP code `0x60`:
-
-```cmd
-writeValueToDisplay.exe 0 0x11 0x60
-```
-
-### LG UltraGear monitors (vendor VCP `0xF4`, source address `0x50`)
-
-Tested on LG UltraGear models (such as 27GP850-B) where standard VCP `0x60` is unsupported. Your mileage may vary on other monitors — **use at your own risk**.
-
-Switch display `0` to **HDMI 1**:
-
-```cmd
-writeValueToDisplay.exe 0 0x90 0xF4 0x50
-```
-
-Switch display `0` to **DisplayPort**:
-
-```cmd
+:: Or target display index 0 (DisplayPort = 0xD0, HDMI 1 = 0x90)
 writeValueToDisplay.exe 0 0xD0 0xF4 0x50
 ```
 
-### Scripting / Shortcut Example
+### 3. Switch inputs via USB HID (LG UltraGear 32GQ850-B)
 
-You can save a `.bat` file (or bind it to a desktop shortcut / AutoHotkey hotkey) to toggle inputs with a single keypress:
+Requires the monitor's USB-B/USB-C upstream port connected to your PC (`0x50` is the default source byte in `--ultragear` mode):
+
+```cmd
+writeValueToDisplay.exe --ultragear 0x00D0 0xF4 0x50   :: Switch to DisplayPort
+writeValueToDisplay.exe --ultragear 0x0091 0xF4 0x50   :: Switch to HDMI 2
+```
+
+Add `--verbose` to inspect raw TX/RX HID packets. Standard DDC/CI commands also work via NVAPI (e.g., `writeValueToDisplay.exe 0 0x32 0x10` sets brightness to 50%, `writeValueToDisplay.exe 0 0x11 0x60` switches standard VCP `0x60`).
+
+### 4. Keyboard shortcuts / `.bat` scripts
+
+Bind a `.bat` file to a desktop shortcut or AutoHotkey hotkey for one-keypress switching:
 
 ```bat
 @echo off
-"%~dp0writeValueToDisplay.exe" 0 0xD0 0xF4 0x50
+"%~dp0writeValueToDisplay.exe" --ultragear 0x00D0 0xF4 0x50
 if errorlevel 1 pause
 ```
 
-## Automatic dual-monitor switching (tray app)
+*(Note: All numeric values except `display_index` are parsed as hexadecimal. See `--help` for all flags and exit codes `0`–`4`.)*
 
-`UltraFineSwitch.exe` is a small tray app that moves **both** LG monitors between a desktop PC and a laptop in sync with a USB peripheral switch (e.g. UGREEN). It watches a keyboard that follows the switch (`VID_05AC&PID_024F`):
+---
 
-| Keyboard | UltraGear 32GQ850-B (USB HID) | UltraFine (NVAPI I2C) |
-| -------- | ----------------------------- | --------------------- |
-| Connects to the desktop | DisplayPort (`0xF4 = 0x00D0`, source `0x50`) | HDMI 1 (`0xF4 = 0x0090`, source `0x50`) |
-| Disconnects from the desktop | HDMI 2 (`0xF4 = 0x0091`, source `0x50`) | HDMI 2 (`0xF4 = 0x0091`, source `0x50`) |
+## Optional: Automatic Multi-Monitor Switching (Software KVM)
 
-The UltraGear ignores DDC/CI over DisplayPort, so it is driven through its USB upstream port instead (the same HID I2C bridge LG OnScreen Control uses). The protocol is documented in [docs/ultragear-hid-protocol.md](docs/ultragear-hid-protocol.md); the reference script is [diagnostics/test_hid_i2c.py](diagnostics/test_hid_i2c.py) (`pip install hidapi`).
+If you use a **USB peripheral switch** (such as a UGREEN USB switch) to share your keyboard and mouse between a desktop PC and a laptop, **`UltraFineSwitch.exe`** can automatically switch both monitors whenever you press the switch button:
 
-### Setup
+| USB Switch State (Keyboard on Desktop) | LG UltraGear 32GQ850-B (USB HID) | LG UltraFine (NVAPI I²C) |
+| --- | --- | --- |
+| **Connected** (Desktop active) | DisplayPort (`0xF4 = 0x00D0`, `0x50`) | HDMI 1 (`0xF4 = 0x0090`, `0x50`) |
+| **Disconnected** (Laptop active) | HDMI 2 (`0xF4 = 0x0091`, `0x50`) | HDMI 2 (`0xF4 = 0x0091`, `0x50`) |
 
-1. Connect the UltraGear's **USB-B upstream port to the desktop PC** (the HID bridge lives there).
-2. Build the tray app (no SDK needed, uses the built-in .NET Framework compiler): `.\build-tray.ps1`. Get `writeValueToDisplay.exe` from the release or build it below.
-3. Put both exes in one folder and run `UltraFineSwitch.exe`. Optionally right-click it and choose **Pin to taskbar**. The tray menu has manual *Switch both monitors to Desktop/Laptop*, *Open log* and *Exit*.
-4. Adjust the constants at the top of [UltraFineSwitch.cs](UltraFineSwitch.cs) (keyboard VID/PID, UltraFine EDID serial, input codes) and rebuild if your hardware differs. Find the UltraFine serial with `writeValueToDisplay.exe --list`.
+1. Place `UltraFineSwitch.exe` and `writeValueToDisplay.exe` in the same folder.
+2. Connect the UltraGear's USB-B upstream cable to the desktop PC.
+3. Run `UltraFineSwitch.exe` (optionally pin it to your taskbar). Right-click the tray icon to switch manually, open `UltraFineSwitch.log`, or exit.
+4. To customize the tracked USB device (`KeyboardVidPid`), monitor EDID serial (`UltraFineSerial`), or input hex codes, edit the constants at the top of [`UltraFineSwitch.cs`](UltraFineSwitch.cs) and rebuild with `.\build-tray.ps1` (no SDK needed).
 
-### How it works
+See [**docs/auto-switch-workflow.md**](docs/auto-switch-workflow.md) for the event-driven `WM_DEVICECHANGE` architecture, debouncing, parallel retry logic, and troubleshooting.
 
-```mermaid
-flowchart LR
-    A[USB switch pressed] --> B[Windows WM_DEVICECHANGE]
-    B --> C["Debounce 500 ms"]
-    C --> D[Single worker thread]
-    D --> E{"Keyboard present?<br/>(changed since last check)"}
-    E -- no --> Z[Nothing to do]
-    E -- yes --> F["UltraGear: --ultragear value<br/>(USB HID, up to 3 tries)"]
-    E -- yes --> G["UltraFine: --serial value<br/>(NVAPI, up to 3 tries)"]
-```
+---
 
-* **Event driven**: a hidden window receives `WM_DEVICECHANGE`; events are debounced and processed one at a time by a single worker. A 15 s reconciliation check and a resume-from-sleep check exist only as safety nets, and the log records which trigger fired.
-* **Independent monitors**: each monitor is switched on its own thread with up to 3 attempts, so a failure or disconnection on one never stops the other. Each attempt runs `writeValueToDisplay.exe` with a 15 s timeout.
-* **Stable UltraFine identity**: the UltraFine is found by its EDID serial, not its NVAPI index. The index (`1`) is used only if no display exposes a readable EDID.
-* **Honest logging**: `UltraFineSwitch.log` (next to the exe) says "command sent", never "switched". The UltraGear's input register cannot be read back, so a successful bridge reply does not prove the physical input changed.
+## Deep-Dive Documentation & Diagnostics
+
+* [**USB HID I²C Bridge Protocol**](docs/ultragear-hid-protocol.md) — Reverse-engineered `043E:9A8A` handshake, 65-byte report layout, I²C framing, checksums, and timing.
+* [**Auto-Switch Software KVM Workflow**](docs/auto-switch-workflow.md) — Tray app state machine, exit codes, and configuration guide.
+* [**`diagnostics/test_hid_i2c.py`**](diagnostics/test_hid_i2c.py) — Standalone Python (`hidapi`) reference and diagnostic script for probing LG HID interfaces.
+
+---
+
 ## Safety Notes
 
-* **Cannot overwrite monitor EDID**: The 7-bit I2C slave address is hardcoded to **`0x37`** (`0x6E` write address, `bIsDDCPort = TRUE`), targeting only the monitor's DDC/CI control channel. Passing `0x50` as `register_address` sets the DDC/CI source-address byte in the packet and **does not** write to the monitor's EDID EEPROM (slave address `0x50`).
-* **Verify your index first**: Always run `--list` and test with a harmless VCP command (such as brightness `0x10`) before sending vendor-specific codes (`0xE0..0xFF`).
-* **OSD lockup recovery**: Sending unsupported vendor codes can occasionally cause a monitor's OSD to stop responding until you unplug and replug the monitor's power cable.
+* **Cannot overwrite monitor EDID:** The 7-bit I²C slave address is hardcoded to **`0x37`** (`0x6E` write address, `bIsDDCPort = TRUE`), targeting only the DDC/CI control channel. Passing `0x50` sets the DDC/CI source-address byte in the packet and **does not** write to the monitor's EDID EEPROM (slave address `0x50`).
+* **Verify your display first:** Run `--list` and test with a harmless command (such as brightness `0x10`) before sending vendor-specific codes (`0xE0..0xFF`).
+* **OSD lockup recovery:** Sending unsupported vendor codes can occasionally cause a monitor's OSD to freeze until you power-cycle the monitor.
+
+---
 
 ## Building from Source
 
-### GitHub Actions (Reproducible Build)
+* **GitHub Actions:** [`.github/workflows/build.yml`](.github/workflows/build.yml) compiles `writeValueToDisplay.exe`, runs protocol unit tests (`tests/protocol_test.cpp`), runs CLI smoke tests, and builds `UltraFineSwitch.exe`.
+* **Local C++ Build (x64 Native Tools Command Prompt for VS):**
+  ```cmd
+  git clone https://github.com/NVIDIA/nvapi.git nvapi
+  cl.exe /nologo /std:c++17 /O2 /EHsc /GS /sdl /W4 /WX /external:I nvapi /external:W0 writeValueToDisplay.cpp lg_hid.cpp /Fe:writeValueToDisplay.exe /link /LIBPATH:nvapi\amd64 /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
+  ```
+* **Local Tray App Build (PowerShell):**
+  ```powershell
+  .\build-tray.ps1
+  ```
 
-The [Build Windows x64](.github/workflows/build.yml) workflow compiles `writeValueToDisplay.exe` on `windows-latest` using MSVC (`/std:c++17 /O2 /EHsc /GS /sdl /W4 /WX`) and the official [NVIDIA/nvapi](https://github.com/NVIDIA/nvapi) SDK, runs CLI validation smoke tests, prints the SHA-256 hash, and uploads `writeValueToDisplay-win64` as a build artifact.
+---
 
-### Local Build (Windows x64, MSVC)
+## Attribution & Licensing
 
-1. Clone the official NVIDIA NVAPI SDK:
-   ```cmd
-   git clone https://github.com/NVIDIA/nvapi.git nvapi
-   ```
-2. Open an **x64 Native Tools Command Prompt for VS** and compile:
-   ```cmd
-   cl.exe /nologo /std:c++17 /O2 /EHsc /GS /sdl /W4 /WX /external:I nvapi /external:W0 writeValueToDisplay.cpp /Fe:writeValueToDisplay.exe /link /LIBPATH:nvapi\amd64 /DYNAMICBASE /NXCOMPAT /HIGHENTROPYVA
-   ```
+* **Original NVAPI Foundation:** Forked from [kaleb422/NVapi-write-value-to-monitor](https://github.com/kaleb422/NVapi-write-value-to-monitor), which pioneered bypassing Windows' hardcoded `0x51` DDC/CI source address via `NvAPI_I2CWrite`.
+* **LG `0xF4` / `0x50` Research:** Built upon the community findings in [rockowitz/ddcutil#100](https://github.com/rockowitz/ddcutil/issues/100).
+* **USB HID I²C Bridge:** Reverse-engineered and implemented in this project for LG monitors that block input switching over DisplayPort/HDMI.
+* **Dependencies & License:** Uses the official [NVIDIA/nvapi](https://github.com/NVIDIA/nvapi) SDK and Windows `hid.lib` / `setupapi.lib`. No separate `LICENSE` file is included in the upstream repository; please retain attribution to the original authors and referenced research when reusing or redistributing.
